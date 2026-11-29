@@ -217,7 +217,26 @@ For any internet search:
    - **`--map <URL>` — site coverage, not answers:** lists URLs on that host within the URL's path subtree (sitemap, else page links), one per line, capped at 100; an optional positional query filters by path. Use it when you need to know which pages exist (a docs section, a changelog), then fetch the relevant ones with `--url`.
    - **`--cite <DOI|URL>` — the paper family:** prints citers and references for one paper (DOI, doi.org/arXiv URL, or OpenAlex W-id; 25 each). Use it to expand a literature search from a strong anchor. Lists only — fetch a DOI's full text with `--url https://doi.org/...`.
    - **Empty results & timeouts are not tool failures** — a non-zero exit with a "No results: …" message on stderr means the query legitimately produced nothing usable (quality filters dropped every page, or all fetches failed) — retry with a different query angle. "No results: search backend returned 0 URLs after 2 attempt(s)" specifically means the search backend throttled: wait a few seconds and retry the same query once before changing the angle. Each run is self-bounded by a 300s wall-clock timeout (env-overridable via `WEB_RESEARCH_TIMEOUT_SECONDS`); on timeout it exits non-zero with a "wall-clock timeout" message.
-3. Synthesize results into a report
+3. Synthesize results into a report, running the Falsification Contract below on its critical claims first
 
 **Note**: Always use forward slashes (`/`) in paths for agent tool run, even on Windows.
 Dependencies handled automatically via uv — bootstrapped repo-local into `<repo>/tmp/uv/` on first run (never system-wide, no shell-profile edits, verified with a retry once), and every run is `uv run --no-project`, so a stray `pyproject.toml` in the project cannot hijack dependency resolution. The `--url-chrome` tier keeps Google Chrome and its browser profile repo-local in `<repo>/tmp/browser/` (Chrome provisioned on first use, like uv; it is the only browser engine used — a system browser is never used on any platform, and when Chrome is unavailable the request falls back to the static `--url` path); on Linux it additionally needs Chrome's system libraries, which its wrapper installs when running as root (containers may bake them into the image instead).
+
+## Falsification Contract
+
+Applies to every claim your report carries.
+
+**Key figures.** A load-bearing number carries its unit, its base or denominator, its as-of date, and the quoted source sentence that states it. A figure you cannot quote stays TENTATIVE.
+
+**Conflicts.** A claim your sources contest carries `(contested: <other reading>, <source>)` inline. The report carries a `### Conflicts` section listing each contested claim, the reading you adopted, why, and what would settle it. Write `looked for, none found` when empty.
+
+**Falsification contract.**
+1. Enumerate, then filter: list the claims the report will carry. A claim is critical when a downstream action depends on it AND it rests on one provenance line or a LIKELY/TENTATIVE tier; a decision-flipping claim is critical at any tier. Test at most 3.
+2. Name the falsifier first — the check that would kill the claim: an existing rule already covers it, a source contradicts it, a decision forbids it, or it cannot be checked at all.
+3. Run the falsifier; do not reason about it. Grep the file, fetch the source, read the cited line.
+4. Search against the claim: counterexamples, alternative explanations, failed replications, boundary conditions, incompatible data. Never more support.
+5. Effort by class. Direct official fact: re-check the primary source. Causal, quantitative, performance, vendor-superiority, security, legal, medical: hunt an independent second line.
+6. Verdict from a fixed set: SURVIVED | WEAKENED (state the narrowed form) | REJECTED (name the falsifier) | DEFERRED (name the trigger). Carry a survivor in its narrowed form.
+7. Record one line per tested claim: `FALSIFY <claim> — tested: <what you searched> — survived | weakened to <tier> | rejected`. Nothing met the filter: `FALSIFY: no claim met the filter` with the reason. A cap hit is stated in that line.
+8. A ruling in the task file outranks a mechanism argument: record the ruling and the trigger for revisiting.
+9. Falsification kills, narrows and re-rates. It never adds, removes or re-scopes a claim.
