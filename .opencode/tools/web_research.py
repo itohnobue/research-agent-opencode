@@ -14,7 +14,7 @@ Unified tool combining search and fetch into a single optimized workflow:
 4. Scrapling text extraction fallback for "Too short" pages
 5. Search mode: full filtered text is written to a report file in
    tmp/webresearch/ (run-id.txt). stdout carries exactly ONE line:
-   `REPORT: <path> | INDEX lines 1-<D> | <N> pages[, <M> fetch failures]`.
+   `REPORT: <path> | INDEX lines 1-<D> | <N> pages[, <M> fetch failures][, <K> PDF links]`.
    The file's first D lines are the INDEX: query + one line per page
    (`N. [date] line L — Title — URL`, L = absolute line of that page's
    `=== <url> ===` header), then NOTES — fetch failures per URL, dropped-

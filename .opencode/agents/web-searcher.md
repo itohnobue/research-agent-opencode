@@ -77,7 +77,7 @@ Fixed tuned defaults — no count/result-limiting or output-format flags exist. 
 | Option | Description |
 |--------|-------------|
 | `--url <URL>` | Direct fetch of one URL (skips search, raw — no quality filters); full page text (nav/boilerplate included) saved to its own report file in `tmp/webresearch/` |
-| `--url-chrome <URL>` | **Force** the real-browser fetch (Google Chrome) for that page. **Only after `--url` on that same URL clearly failed** (non-zero exit, `OUTCOME:` not `ok`, or a wall instead of the page) — never first attempt; see below. Options: `--wait N` (minimum settle), `--max-wait N` (cap, default 30), `--scroll`, `--screenshot` |
+| `--url-chrome <URL>` | **Force** the real-browser fetch (Google Chrome) for that page. **Only after `--url` on that same URL clearly failed** (non-zero exit, `OUTCOME:` not `ok`, or a wall instead of the page) — never first attempt; see below. Options: `--wait N` (minimum settle), `--max-wait N` (cap, default 30), `--scroll`, `--screenshot`, `--profile-reset`, `--timeout N` |
 | `--no-render` | Disable automatic browser retry entirely (pure static path) |
 | `--since <d\|w\|m\|y>` | Optional engine time window for primary search: last day/week/month/year. Only when a period matters (recent days/weeks/months or a named period); never conceptual/how-to. Trades recall for recency — a canonical older source can disappear. Index `NOTES` records `since w` when set. |
 | `--map <URL>` | List URLs on that host inside the URL's path subtree (sitemap, else page links), one per line; optional positional query filters by path tokens. Use for docs coverage, not answers. Lists only — fetch pages with `--url`. Fixed cap: 100 URLs. |
@@ -177,4 +177,4 @@ Never return with:
 - **Structured sources**: a feed URL returns one record of dated entries with entry URLs; a Hacker News item URL returns the thread as `[d<depth>] author: comment` lines; an arXiv URL returns the abstract plus the paper's full text. Read them like any other report page.
 - **Filtered patterns**: image extensions (.jpg/.png/.gif/.svg/.webp), /login, /signin, /signup, /cart, /checkout, /tag/, /tags/, /category/, /categories/, /archive/, /page/N, bing.com/aclick ad redirects, www.yahoo.com, finance.yahoo.com, www.aol.com (EU consent walls)
 - **CAPTCHA/blocked**: Some sites detect automated access — content will be skipped
-- **Dependencies**: Handled automatically via uv (no setup needed)
+- **Dependencies**: Handled automatically via uv (bootstrapped repo-local into `tmp/uv/`, `uv run --no-project`; Chrome in `tmp/browser/chrome/`).
