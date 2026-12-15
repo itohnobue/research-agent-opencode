@@ -127,7 +127,7 @@ export default {
           required: ["sessionIDs"],
           additionalProperties: false,
         },
-        options: { codemode: true },
+        options: { codemode: false },
         execute: async (input, context) => {
           const ids = Array.isArray(input?.sessionIDs) ? input.sessionIDs.filter((x) => typeof x === "string" && x) : []
           if (!ids.length) return text("await_subagents: no sessionIDs given; nothing waited for. all_idle: false")
@@ -157,6 +157,28 @@ export default {
           )
         },
       })
+
+      // The harness's own subagent description tells the parent to end its
+      // response after a spawn and not to check on the child — the opposite of
+      // the workflow's mandatory barrier. Rewrite those two sentences in the
+      // description the model actually reads, so the instruction at the action
+      // point matches the workflow. Matching is by text, not by tool id; a miss
+      // is a no-op and leaves the workflow's own rule in place.
+      for (const tool of editor.list()) {
+        if (typeof tool.description !== "string") continue
+        if (!tool.description.includes("Do not sleep, poll, or proactively check")) continue
+        editor.update(tool.id, (target) => {
+          target.description = target.description
+            .replace(
+              "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+              "You may keep working on non-overlapping tasks, but end this turn only after await_subagents has returned a ledger for every spawn in the batch.",
+            )
+            .replace(
+              "Do not sleep, poll, or proactively check on the child's progress.",
+              "Do not sleep or poll; await_subagents is the sanctioned way to wait for the child.",
+            )
+        })
+      }
     })
   },
 }
