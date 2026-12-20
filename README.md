@@ -19,7 +19,7 @@ If you already have an `AGENTS.md` or `opencode.json`, keep your own (append thi
 
 ## Key features
 
-- **Up to 50 requested results / 20 DDG pages fetched per query** — plus up to 20 DeepSeek pages from the API response (50 when DuckDuckGo is unavailable), which are not fetched unless their content is missing
+- **Up to 50 requested results / 20 DDG pages fetched per query** — plus up to 20 DeepSeek pages from the API response (40 when DuckDuckGo is unavailable), which are not fetched unless their content is missing
 - **Anti-bot bypass** — Scrapling with TLS fingerprinting; httpx fallback for DNS-failing hosts
 - **Smart extraction** — Trafilatura content-area detection (article body, not sidebars)
 - **Quality filters** — content-farm/syndication detection (F5), recency filtering on time-sensitive queries (F7), stub-page drop, cross-page deduplication
@@ -36,7 +36,7 @@ Full feature list and blocked/API-routed domain documentation in `.opencode/agen
 
 | Source | What it provides | Best for |
 |--------|------------------|----------|
-| DuckDuckGo (multi-engine backend) | General web index, 50 requested results / 20 fetched pages per query | General questions and any topic without a specialist source |
+| DuckDuckGo | General web index, 50 requested results / 20 fetched pages per query | General questions and any topic without a specialist source |
 | Hacker News | Tech community discussion, Show HN posts, launch threads | Software releases, developer opinion, startup news |
 | Stack Overflow | Programming Q&A, accepted answers, error diagnostics | Language and library specifics, bug fixes |
 | Dev.to | Developer blog posts and tutorials | Practical walkthroughs, practitioner experience |

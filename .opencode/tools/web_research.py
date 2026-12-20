@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["scrapling[fetchers]", "ddgs", "trafilatura", "rank-bm25", "httpx", "feedparser", "pypdf"]
+# dependencies = ["scrapling[fetchers]", "ddgs>=9.16.0", "trafilatura", "rank-bm25", "httpx", "feedparser", "pypdf"]
 # ///
 # -*- coding: utf-8 -*-
 """
@@ -46,7 +46,7 @@ Unified tool combining search and fetch into a single optimized workflow:
 10. --cite SEED: citers + references for one paper (DOI, doi.org/arXiv URL or
    OpenAlex id), 25 per section, OpenAlex with a Semantic Scholar fallback.
 11. Optional DeepSeek backend (WEB_RESEARCH_DEEPSEEK=1, off by default): its
-   in-house search runs alongside DuckDuckGo and contributes 20 pages, or 50
+   in-house search runs alongside DuckDuckGo and contributes 20 pages, or 40
    when DuckDuckGo returns nothing. Key comes from the user's OpenCode
    config (DEEPSEEK_API_KEY overrides). Every search request asks for page
    content (need_content): a result that comes back with content is written
@@ -65,7 +65,7 @@ Usage:
     python web_research.py --cite 10.1038/s41586-020-2649-2  # Citers + references for a paper
 
 (fixed tuned settings: request up to 50 results, fetch up to 20 pages,
-plain-text output; with the DeepSeek backend its 20/50 result pages arrive with
+plain-text output; with the DeepSeek backend its 20/40 result pages arrive with
 their content and are not fetched here)
 """
 
@@ -88,6 +88,7 @@ import threading
 import time
 import types
 import urllib.parse
+import urllib.request
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from html import unescape
@@ -155,22 +156,38 @@ WALL_TIMEOUT: int = _wall_timeout_default()
 #
 # ddgs raises "No results found" both for a genuinely empty query and under
 # throttling (observed live: back-to-back calls fail, the same query succeeds
-# seconds later). One retry is the bound: it rescues the throttle case at the
-# cost of one extra request when the query is truly empty. A partial result set
-# is never re-requested.
+# seconds later). Fail over once after one backed-off, jittered retry: a tight
+# retry loop deepens a block. A partial result set is never re-requested.
 # ---------------------------------------------------------------------------
 SEARCH_MAX_ATTEMPTS: int = 2
 
 
 def _search_retry_delay_default() -> float:
-    """Seconds between search attempts; env-overridable, fail-soft."""
+    """Base seconds before the single retry; env-overridable, fail-soft."""
     try:
-        return max(0.0, float(os.environ.get("WEB_RESEARCH_SEARCH_RETRY_DELAY", "2.5")))
+        return max(0.0, float(os.environ.get("WEB_RESEARCH_SEARCH_RETRY_DELAY", "3.0")))
     except ValueError:
-        return 2.5
+        return 3.0
 
 
 SEARCH_RETRY_DELAY: float = _search_retry_delay_default()
+
+
+def _search_retry_delay(attempt: int) -> float:
+    """Exponential base plus jitter (seconds); attempt 1 is the first retry."""
+    base = SEARCH_RETRY_DELAY * (2 ** max(0, attempt - 1))
+    return base + random.uniform(0.5, 1.5)
+
+
+def _safe_error_detail(exc: BaseException, max_len: int = 240) -> str:
+    """One-line exception detail safe for NOTES/usage (redact URL credentials)."""
+    detail = " ".join(str(exc).split())
+    text = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    proxy = os.environ.get("DDGS_PROXY", "").strip()
+    if proxy:
+        text = text.replace(proxy, "[proxy]")
+    text = re.sub(r"(?i)([a-z][a-z0-9+.\-]*://)[^/\s@]+@", r"\1[redacted]@", text)
+    return text[:max_len]
 
 # ---------------------------------------------------------------------------
 # Domain routing
@@ -737,6 +754,23 @@ def print_usage_stats(quality: bool = False) -> None:
     print(f"Success rate:      {ok_count}/{total} ({100*ok_count/total:.0f}%)")
     print(f"Avg latency:       {avg_ms/1000:.1f}s")
     print(f"Timeouts:          {timeouts}")
+    stage_labels = [
+        ("search_ms", "Search phase"),
+        ("ddg_ms", "  DDG search"),
+        ("deepseek_ms", "  DeepSeek search"),
+        ("bonus_ms", "  Bonus sources"),
+        ("fetch_ms", "Fetch stage"),
+        ("post_ms", "Post-process"),
+    ]
+    stage_lines = []
+    for key, label in stage_labels:
+        vals = [e[key] for e in events if isinstance(e.get(key), (int, float))]
+        if vals:
+            stage_lines.append(f"  {label:18s} {sum(vals)/len(vals)/1000:.1f}s")
+    if stage_lines:
+        print()
+        print(f"Stage latency averages:")
+        print("\n".join(stage_lines))
     print()
     print(f"Mode breakdown:")
     for mode, count in modes.most_common():
@@ -2154,8 +2188,8 @@ def _doi_from_url(url: str) -> Optional[str]:
     return doi or None
 
 
-def _europepmc_pmcid(query: str) -> Optional[str]:
-    """Look up a PMCID in Europe PMC by an exact query (DOI / EXT_ID)."""
+def _europepmc_record(query: str) -> Optional[dict]:
+    """Look up one core Europe PMC record by an exact query (DOI / EXT_ID)."""
     encoded = urllib.parse.quote(query, safe="")
     raw = _http_get_bytes(
         "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
@@ -2167,10 +2201,50 @@ def _europepmc_pmcid(query: str) -> Optional[str]:
     try:
         data = json.loads(raw.decode("utf-8", errors="replace"))
         results = (data.get("resultList") or {}).get("result") or []
-        pmcid = results[0].get("pmcid") if results else None
-        return pmcid.upper() if pmcid else None
+        return results[0] if results else None
     except Exception:
         return None
+
+
+def _europepmc_pmcid(query: str) -> Optional[str]:
+    """Look up a PMCID in Europe PMC by an exact query (DOI / EXT_ID)."""
+    record = _europepmc_record(query)
+    if not record:
+        return None
+    pmcid = record.get("pmcid")
+    return pmcid.upper() if pmcid else None
+
+
+def _format_pubmed_record(record: Optional[dict], pmid: str, max_length: int) -> Optional[str]:
+    """Render a Europe PMC PubMed record (metadata + abstract) as a clean page."""
+    if not record:
+        return None
+    title = _markup_to_text(record.get("title") or "")
+    abstract = _markup_to_text(record.get("abstractText") or "")
+    if not title and not abstract:
+        return None
+    lines = [
+        f"# {title or f'PubMed {pmid}'}",
+        "",
+        f"Source: https://europepmc.org/article/MED/{pmid}",
+        f"PMID: {pmid}",
+    ]
+    authors = (record.get("authorString") or "").strip()
+    if authors:
+        lines.append(f"Authors: {authors}")
+    journal_info = record.get("journalInfo") or {}
+    journal = ((journal_info.get("journal") or {}).get("title")
+               or record.get("journalTitle") or "").strip()
+    year = str(record.get("pubYear") or "").strip()
+    if journal or year:
+        lines.append(f"Journal: {journal}" + (f" ({year})" if year else ""))
+    doi = (record.get("doi") or "").strip()
+    if doi:
+        lines.append(f"DOI: {doi}")
+    if abstract:
+        lines.extend(["", "## Abstract", "", abstract])
+    body = "\n".join(lines).strip()
+    return body[:max_length] if body else None
 
 
 def _fetch_europepmc_xml(pmcid: str, max_length: int) -> Optional[str]:
@@ -2241,11 +2315,15 @@ def _fetch_scholarly_fulltext(url: str, max_length: int) -> Optional[str]:
                 return text
         pmid = _pmid_from_url(url)
         if pmid:
-            pmcid = _europepmc_pmcid(f"EXT_ID:{pmid} AND SRC:MED")
+            record = _europepmc_record(f"EXT_ID:{pmid} AND SRC:MED")
+            pmcid = (record or {}).get("pmcid")
             if pmcid:
-                text = _fetch_europepmc_xml(pmcid, max_length)
+                text = _fetch_europepmc_xml(pmcid.upper(), max_length)
                 if text:
                     return text
+            text = _format_pubmed_record(record, pmid, max_length)
+            if text:
+                return text
     return None
 
 
@@ -2947,8 +3025,10 @@ def _is_academic_query(query: str) -> bool:
 
 
 def _detect_ddg_region(query: str) -> Optional[str]:
-    """Detect DDG region from query script (Unicode ranges). Returns None for Latin."""
+    """Detect DDG region from query script (CJK and Cyrillic); None for other Latin."""
     scripts = {"ja": 0, "zh": 0, "ko": 0}
+    cyrillic = 0
+    ukrainian = 0
     for ch in query:
         cp = ord(ch)
         if 0x3040 <= cp <= 0x30FF or 0x31F0 <= cp <= 0x31FF:  # Hiragana + Katakana
@@ -2957,19 +3037,25 @@ def _detect_ddg_region(query: str) -> Optional[str]:
             scripts["zh"] += 1  # tentative — overridden by ja if kana present
         elif 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF:  # Hangul
             scripts["ko"] += 1
+        elif 0x0400 <= cp <= 0x052F:  # Cyrillic
+            cyrillic += 1
+            if ch in "іІїЇєЄґҐ":
+                ukrainian += 1
     # If kana detected, CJK chars are also Japanese
     if scripts["ja"] > 0:
         scripts["ja"] += scripts["zh"]
         scripts["zh"] = 0
     top = max(scripts, key=scripts.get)
-    if scripts[top] == 0:
-        return None
-    region_map = {"ja": "jp-jp", "zh": "zh-cn", "ko": "kr-kr"}
-    return region_map.get(top)
+    if scripts[top] > 0:
+        region_map = {"ja": "jp-jp", "zh": "zh-cn", "ko": "kr-kr"}
+        return region_map.get(top)
+    if cyrillic > 0:
+        return "ua-uk" if ukrainian > 0 else "ru-ru"
+    return None
 
 
 class DuckDuckGoSearch:
-    """DuckDuckGo search with early URL filtering."""
+    """DuckDuckGo HTML search with early URL filtering (ddgs backend=duckduckgo)."""
 
     def search(
         self,
@@ -2986,7 +3072,11 @@ class DuckDuckGoSearch:
         seen_urls: Set[str] = set()
         count = 0
 
-        ddg = DDGS(verify=False)
+        # DuckDuckGo-only: ddgs "auto" fans out to many engines (Brave/Google/
+        # Mojeek/Startpage/Grokipedia/Wikipedia), most of which 403/429/timeout
+        # from the search hosts and stretch a failed attempt to 9-13s. Keep
+        # DuckDuckGo first with a bounded 5s timeout; the caller falls back.
+        ddg = DDGS(verify=False, timeout=5)
         ddg_kwargs = {}
         if region:
             ddg_kwargs["region"] = region
@@ -2995,7 +3085,7 @@ class DuckDuckGoSearch:
         # Request exactly `num_results` (not 2x): paginating a doubled count costs
         # ~2-3s and most extra hits are duplicates/blocked anyway — the count
         # loop already caps the yield.
-        for r in ddg.text(query, max_results=num_results, **ddg_kwargs):
+        for r in ddg.text(query, max_results=num_results, backend="duckduckgo", **ddg_kwargs):
             url = r.get("href", "")
             if url and url not in seen_urls and is_valid_url(url) and not is_blocked_url(url):
                 seen_urls.add(url)
@@ -3032,20 +3122,110 @@ class MultiSearch:
 
 
 # =============================================================================
+# SCHOLARLY BONUS QUERY BUILDER
+# =============================================================================
+
+# Filler words dropped from natural-language queries before sending them to the
+# scholarly bonus APIs. PubMed implicitly ANDs every term it receives and arXiv
+# ANDs every boolean operand; a full question sentence of 8-15 words therefore
+# returns zero. Keep domain words (including short acronyms and drug names).
+_SCHOLARLY_STOPWORDS = frozenset("""
+a an the and or but if then than so as at by for from in into of on onto over
+to with within without about above after against along among around before
+behind below beneath beside between beyond during except inside near off out
+outside past since through throughout under underneath until up upon via
+what how why when where which who whom whose is are was were be been being am
+do does did done can could should would will shall may might must
+study studies research review reviews analysis analyses evidence overview
+systematic literature paper papers article articles recent latest new advances
+applications current update updates
+""".split())
+
+
+def _scholarly_terms(query: str, max_terms: int = 4) -> List[str]:
+    """Extract distinct meaningful terms from a natural-language query."""
+    terms: List[str] = []
+    seen: Set[str] = set()
+    for token in re.findall(r"\w(?:[\w'-]*\w)?", query, flags=re.UNICODE):
+        term = token.strip("'-").lower()
+        if len(term) < 2 or term in _SCHOLARLY_STOPWORDS:
+            continue
+        if re.fullmatch(r"\d{4}", term):
+            continue
+        if term not in seen:
+            seen.add(term)
+            terms.append(term)
+        if len(terms) >= max_terms:
+            break
+    return terms
+
+
+def _arxiv_terms(query: str, max_terms: int = 3) -> List[str]:
+    """Extract arXiv-safe terms (no hyphen/boolean syntax from raw tokens)."""
+    terms: List[str] = []
+    seen: Set[str] = set()
+    for token in _scholarly_terms(query, max_terms=max_terms * 2):
+        for part in re.findall(r"[^\W_]+", token, flags=re.UNICODE):
+            term = part.lower()
+            if len(term) < 2 or term.isdigit() or term in _SCHOLARLY_STOPWORDS:
+                continue
+            if term not in seen:
+                seen.add(term)
+                terms.append(term)
+            if len(terms) >= max_terms:
+                return terms
+    return terms
+
+
+def _has_pubmed_syntax(query: str) -> bool:
+    """Detect caller-supplied PubMed query syntax that must pass through as-is."""
+    return bool(re.search(r'["()\[\]]|\b(?:AND|OR|NOT)\b', query))
+
+
+def _pubmed_query_candidates(query: str) -> List[str]:
+    """Ordered PubMed `term` values: 3-4 core terms, then a 2-term fallback."""
+    if _has_pubmed_syntax(query):
+        return [query]
+    terms = _scholarly_terms(query, max_terms=4)
+    if not terms:
+        return [query]
+    candidates = [" ".join(terms)]
+    if len(terms) > 2:
+        candidates.append(" ".join(terms[:2]))
+    return candidates
+
+
+def _arxiv_query_candidates(query: str) -> List[str]:
+    """Ordered arXiv `search_query` values: two-term AND, then an anchored fallback."""
+    terms = _arxiv_terms(query, max_terms=3)
+    if not terms:
+        return [query]
+    if len(terms) == 1:
+        return [f"all:{terms[0]}"]
+    candidates = [" AND ".join(f"all:{term}" for term in terms[:2])]
+    if len(terms) >= 3:
+        candidates.append(
+            f"all:{terms[0]} AND (all:{terms[1]} OR all:{terms[2]})"
+        )
+    else:
+        candidates.append(f"all:{terms[0]} OR all:{terms[1]}")
+    return candidates
+
+
+# =============================================================================
 # DEEPSEEK SEARCH (optional — WEB_RESEARCH_DEEPSEEK=1)
 # =============================================================================
 
 # One request per query. Billing is per successful request, not per result or
-# per content page, so the whole inventory is free: ask for the largest count
-# the API accepts (50) and enqueue only what the current mode warrants — the
-# surplus is insurance against blocked URLs, PDFs, duplicates and missing
-# content, not extra report pages.
-DEEPSEEK_REQUEST_COUNT = 50   # API maximum; the request price is the same
+# per content page. Tuned to 40 (not the API maximum 50): the top 40 keeps the
+# ranking quality and ~30 unique domains per fallback report while dropping the
+# slowest 10-page tail; the healthy path still enqueues only 20.
+DEEPSEEK_REQUEST_COUNT = 40   # tuned request inventory (API max 50)
 DEEPSEEK_HEALTHY_LIMIT = 20   # pages added while DuckDuckGo is delivering
-DEEPSEEK_FALLBACK_LIMIT = 50  # pages used when DuckDuckGo returns nothing
+DEEPSEEK_FALLBACK_LIMIT = 40  # pages used when DuckDuckGo returns nothing
 # need_content makes the API extract every result's page before answering, so
 # the search call needs real headroom: the old content-less call answered in
-# 1-3s, and 10s is too tight once text is generated for up to 50 pages.
+# 1-3s, and 10s is too tight once text is generated for up to 40 pages.
 DEEPSEEK_SEARCH_TIMEOUT = 25.0
 # One response body carries up to 50 page texts; bound the read so an
 # unterminated stream can never balloon memory.
@@ -3241,6 +3421,7 @@ async def run_research_async(
             ds_consumed = 0
             if ds_pool is not None:
                 def _run_deepseek() -> List[DeepSeekHit]:
+                    ds_t0 = time.monotonic()
                     try:
                         return DeepSeekSearch().search(
                             config.query, DEEPSEEK_REQUEST_COUNT,
@@ -3253,6 +3434,8 @@ async def run_research_async(
                         )
                         logger.debug(f"DeepSeek search failed: {e}")
                         return []
+                    finally:
+                        status["deepseek_search_ms"] = int((time.monotonic() - ds_t0) * 1000)
                 ds_future = ds_pool.submit(_run_deepseek)
 
             def _ds_ready() -> bool:
@@ -3371,18 +3554,26 @@ async def run_research_async(
                     _enqueue_ds(DEEPSEEK_HEALTHY_LIMIT)
 
             attempts = 0
+            ddg_search_s = 0.0
             while attempts < SEARCH_MAX_ATTEMPTS:
                 attempts += 1
                 before = ddg_seen
+                ddg_attempt_t0 = time.monotonic()
+                attempt_failed = False
                 try:
                     consume_primary(config.since or None)
                 except Exception as e:
                     # ddgs raises for both throttling and a genuinely empty query;
-                    # the class name goes into the run status for the final report.
-                    status["search_error"] = type(e).__name__
-                    logger.debug(f"DDG search failed: {e}")
+                    # keep the sanitized detail for the final report/usage.
+                    attempt_failed = True
+                    status["search_error"] = _safe_error_detail(e)
+                    logger.debug(f"DDG search failed: {_safe_error_detail(e)}")
                     if progress.verbose:
                         print(f"  DDG search failed ({type(e).__name__})", file=sys.stderr)
+                finally:
+                    ddg_search_s += time.monotonic() - ddg_attempt_t0
+                if ddg_seen > before and not attempt_failed:
+                    status.pop("search_error", None)
                 # Retry only when the attempt produced NOTHING. A partial set is
                 # never re-requested.
                 if ddg_seen > before or attempts >= SEARCH_MAX_ATTEMPTS:
@@ -3396,11 +3587,13 @@ async def run_research_async(
                         pass
                 if _ds_remaining() > 0:
                     break
+                retry_delay = _search_retry_delay(attempts)
                 progress.message(
-                    f"  [search] 0 URLs; retrying in {SEARCH_RETRY_DELAY:.1f}s"
+                    f"  [search] 0 URLs; retrying in {retry_delay:.1f}s"
                 )
-                time.sleep(SEARCH_RETRY_DELAY)
+                time.sleep(retry_delay)
             status["search_attempts"] = attempts
+            status["ddg_search_ms"] = int(ddg_search_s * 1000)
 
             # DeepSeek remainder: top up to the mode's page limit. A DDG run
             # that returned nothing hands the whole budget to DeepSeek.
@@ -3453,68 +3646,101 @@ async def run_research_async(
             # it raised the per-run call count. Publisher coverage stays a
             # manual second query (site: operators pass through unchanged).
             def _bonus_arxiv():
-                """Search arXiv API, fallback to Semantic Scholar if arXiv fails."""
-                arxiv_ok = False
-                try:
-                    import urllib.request
-                    import xml.etree.ElementTree as ET
-                    # Strip dates/filler, use AND between core terms for precision
-                    _arxiv_skip = {"recent", "latest", "new", "advances", "applications",
-                                   "current", "overview", "update", "the", "and", "for", "with", "from"}
-                    words = [w for w in config.query.split()
-                             if not re.match(r'^\d{4}$', w) and w.lower() not in _arxiv_skip]
-                    core = words[:4]  # max 4 key terms
-                    arxiv_query = " AND ".join(f"all:{w}" for w in core) if core else config.query
-                    encoded = urllib.parse.quote_plus(arxiv_query)
-                    api_url = f"http://export.arxiv.org/api/query?search_query={encoded}&start=0&max_results=5&sortBy=relevance"
+                """Search arXiv with one retry, anchored fallback, and term-word filtering."""
+                import urllib.request
+                import xml.etree.ElementTree as ET
+                ns = {"atom": "http://www.w3.org/2005/Atom"}
+
+                def fail(error: str) -> None:
+                    status.setdefault("bonus_errors", {})["arxiv"] = error
+
+                def fetch(query_text: str) -> Optional[List[Tuple[str, str, str]]]:
+                    """Return (href, title, summary) tuples on 200, [] on empty, None on failure."""
+                    encoded = urllib.parse.quote_plus(query_text)
+                    api_url = (
+                        f"http://export.arxiv.org/api/query?search_query={encoded}"
+                        "&start=0&max_results=5&sortBy=relevance"
+                    )
                     req = urllib.request.Request(api_url, headers={"User-Agent": "web-research-tool/1.0"})
-                    with urllib.request.urlopen(req, timeout=3) as resp:
-                        xml_data = resp.read().decode("utf-8", errors="replace")
-                    root = ET.fromstring(xml_data)
-                    ns = {"atom": "http://www.w3.org/2005/Atom"}
-                    for entry in root.findall("atom:entry", ns):
-                        for link in entry.findall("atom:link", ns):
-                            href = link.get("href", "")
-                            if "arxiv.org/abs/" in href:
-                                _enqueue_bonus(href, "arxiv")
-                                arxiv_ok = True
-                                break
-                except Exception:
-                    pass
-                # Fallback: Semantic Scholar if arXiv returned nothing
-                if not arxiv_ok:
-                    try:
-                        import urllib.request
-                        encoded = urllib.parse.quote_plus(config.query)
-                        api_url = f"https://api.semanticscholar.org/graph/v1/paper/search?query={encoded}&limit=10&fields=url,externalIds"
-                        req = urllib.request.Request(api_url, headers={"User-Agent": "web-research-tool/1.0"})
-                        with urllib.request.urlopen(req, timeout=3) as resp:
-                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                        for paper in (data.get("data") or []):
-                            ext_ids = paper.get("externalIds") or {}
-                            arxiv_id = ext_ids.get("ArXiv")
-                            if arxiv_id:
-                                _enqueue_bonus(f"https://arxiv.org/abs/{arxiv_id}", "scholar")
-                            else:
-                                paper_id = paper.get("paperId", "")
-                                if paper_id:
-                                    _enqueue_bonus(f"https://www.semanticscholar.org/paper/{paper_id}", "scholar")
-                    except Exception:
-                        pass
+                    for attempt in range(2):
+                        try:
+                            with urllib.request.urlopen(req, timeout=5) as resp:
+                                xml_data = resp.read().decode("utf-8", errors="replace")
+                            root = ET.fromstring(xml_data)
+                            items: List[Tuple[str, str, str]] = []
+                            seen: Set[str] = set()
+                            for entry in root.findall("atom:entry", ns):
+                                title = entry.findtext("atom:title", default="", namespaces=ns) or ""
+                                summary = entry.findtext("atom:summary", default="", namespaces=ns) or ""
+                                for link in entry.findall("atom:link", ns):
+                                    href = link.get("href", "")
+                                    if "arxiv.org/abs/" in href and href not in seen:
+                                        seen.add(href)
+                                        items.append((href, title, summary))
+                                        break
+                            return items
+                        except Exception as exc:
+                            code = getattr(exc, "code", None)
+                            transient = code in (403, 429, 500, 502, 503, 504) or code is None
+                            if attempt == 0 and transient:
+                                delay = 3.0
+                                headers = getattr(exc, "headers", None)
+                                retry_after = headers.get("Retry-After") if headers else None
+                                if retry_after and str(retry_after).isdigit():
+                                    delay = min(10.0, max(1.0, float(retry_after)))
+                                time.sleep(delay)
+                                continue
+                            fail(f"HTTP {code}" if code else type(exc).__name__)
+                            return None
+                    fail("request failed")
+                    return None
+
+                candidates = _arxiv_query_candidates(config.query)
+                terms = _arxiv_terms(config.query, max_terms=3)
+                patterns = [re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
+                            for term in terms]
+                for idx, arxiv_query in enumerate(candidates):
+                    items = fetch(arxiv_query)
+                    if items is None:
+                        break
+                    if not items:
+                        continue
+                    if idx > 0 and patterns:
+                        ranked = []
+                        for order, (href, title, summary) in enumerate(items):
+                            text = f"{title}\n{summary}"
+                            coverage = sum(1 for pat in patterns if pat.search(text))
+                            if coverage == 0:
+                                continue
+                            title_hits = sum(1 for pat in patterns if pat.search(title))
+                            ranked.append((-coverage, -title_hits, order, href))
+                        ranked.sort()
+                        hrefs = [row[3] for row in ranked]
+                    else:
+                        hrefs = [item[0] for item in items]
+                    if hrefs:
+                        for href in hrefs:
+                            _enqueue_bonus(href, "arxiv")
+                        break
 
             def _bonus_pubmed():
                 """Search PubMed via NCBI E-utilities (free, no key)."""
-                try:
-                    import urllib.request
-                    encoded = urllib.parse.quote_plus(config.query)
+                import urllib.request
+                for term in _pubmed_query_candidates(config.query):
+                    encoded = urllib.parse.quote_plus(term)
                     api_url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={encoded}&retmax=5&retmode=json&sort=relevance"
                     req = urllib.request.Request(api_url, headers={"User-Agent": "web-research-tool/1.0"})
-                    with urllib.request.urlopen(req, timeout=3) as resp:
-                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    for pmid in (data.get("esearchresult", {}).get("idlist") or []):
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    except Exception:
+                        break
+                    pmids = data.get("esearchresult", {}).get("idlist") or []
+                    if not pmids:
+                        continue
+                    for pmid in pmids:
                         _enqueue_bonus(f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/", "pubmed")
-                except Exception:
-                    pass
+                    break
 
             def _bonus_openalex():
                 """Search OpenAlex for papers (free, no key for basic search)."""
@@ -3548,7 +3774,7 @@ async def run_research_async(
                     encoded = urllib.parse.quote_plus(config.query)
                     api_url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={encoded}&format=json&pageSize=5&sort=CITED%20desc"
                     req = urllib.request.Request(api_url, headers={"User-Agent": "web-research-tool/1.0"})
-                    with urllib.request.urlopen(req, timeout=3) as resp:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                     for result in (data.get("resultList", {}).get("result") or []):
                         # PMCID first: the scholarly route turns it into clean
@@ -3680,17 +3906,26 @@ async def run_research_async(
                     pass
 
             bonus_fns = []
+            bonus_requested: List[str] = []
             if config.scientific:
                 bonus_fns.extend([_bonus_arxiv, _bonus_openalex])
+                bonus_requested.extend(["arxiv", "openalex"])
             if config.medical:
                 bonus_fns.extend([_bonus_pubmed, _bonus_europepmc])
+                bonus_requested.extend(["pubmed", "europepmc"])
                 if not config.scientific:
                     bonus_fns.append(_bonus_openalex)
+                    bonus_requested.append("openalex")
             if config.tech:
                 bonus_fns.extend([_bonus_hackernews, _bonus_stackoverflow, _bonus_devto, _bonus_github_repos])
+                bonus_requested.extend(["hackernews", "stackoverflow", "devto", "github"])
+            bonus_t0 = time.monotonic()
             if bonus_fns:
                 with ThreadPoolExecutor(max_workers=len(bonus_fns)) as bonus_pool:
                     list(bonus_pool.map(lambda f: f(), bonus_fns))
+            status["bonus_ms"] = int((time.monotonic() - bonus_t0) * 1000)
+            status["bonus_sources"] = dict(stats.bonus_sources or {})
+            status["bonus_requested"] = bonus_requested
             status["search_urls"] = stats.urls_searched
             status["pdf_links"] = list(pdf_links)
 
@@ -3699,6 +3934,7 @@ async def run_research_async(
                 await loop.run_in_executor(executor, search_and_stream)
 
             search_elapsed = time.monotonic() - t0
+            status["search_ms"] = int(search_elapsed * 1000)
             if status.get("ddg_down"):
                 source_info = f"{stats.urls_searched} URLs (DeepSeek fallback; DDG failed)"
             elif stats.deepseek_urls:
@@ -3722,7 +3958,10 @@ async def run_research_async(
                 )
         except Exception as e:
             search_elapsed = time.monotonic() - t0
-            progress.message(f"  [search] failed after {search_elapsed:.1f}s: {e}")
+            status["search_ms"] = int(search_elapsed * 1000)
+            progress.message(
+                f"  [search] failed after {search_elapsed:.1f}s: {_safe_error_detail(e)}"
+            )
         finally:
             await fetch_queue.put(None)
 
@@ -3787,6 +4026,7 @@ async def run_research_async(
     # Fresh per-run escalation budget (module counter shared across fetch tasks)
     global _BROWSER_ESCALATIONS
     _BROWSER_ESCALATIONS = 0
+    fetch_t0 = time.monotonic()
     asyncio.create_task(search_producer())
     asyncio.create_task(fetch_consumer())
 
@@ -3802,6 +4042,7 @@ async def run_research_async(
         progress.update("fetch", fetched, stats.urls_searched or fetched)
         yield result
 
+    status["fetch_ms"] = int((time.monotonic() - fetch_t0) * 1000)
     if stats.deepseek_content or stats.deepseek_local_fetches:
         progress.message(
             f"  [deepseek] {stats.deepseek_content} page(s) with content "
@@ -4713,7 +4954,7 @@ def _notes_lines(
 
     Nothing here goes to stdout (one line only) and nothing is dropped:
     per-URL fetch failures, quality-filter drop counters, dedup savings,
-    search backend/attempts/error, truncations, warnings.
+    search backend/attempts/error, bonus-source counts, truncations, warnings.
     """
     lines: List[str] = ["NOTES"]
     for r in failures:
@@ -4760,6 +5001,16 @@ def _notes_lines(
             f"- deepseek: {status['deepseek_local_fetches']} result(s) had no usable "
             "content — fetched locally"
         )
+    bonus_sources = status.get("bonus_sources") or {}
+    if bonus_sources:
+        bonus_parts = [f"{count} {name}" for name, count in sorted(bonus_sources.items())]
+        lines.append(f"- bonus: {', '.join(bonus_parts)}")
+    elif status.get("bonus_requested"):
+        lines.append("- bonus: none")
+    bonus_errors = status.get("bonus_errors") or {}
+    if bonus_errors:
+        error_parts = [f"{name}: {err}" for name, err in sorted(bonus_errors.items())]
+        lines.append(f"- bonus errors: {', '.join(error_parts)}")
     if truncated_pages:
         lines.append(f"- truncated: {truncated_pages} page(s) at 200k chars")
     for warning in (warnings or []):
@@ -5691,6 +5942,7 @@ Structured sources: RSS/Atom feeds, Hacker News threads, arXiv full text, PDFs (
         t0 = time.monotonic()
         search_status: dict = {}
         results = run_research(config, search_status)
+        core_ms = int((time.monotonic() - t0) * 1000)
         pdf_links = search_status.get("pdf_links", [])
         ok = [r for r in (results or []) if r.success]
         # Telemetry fields are computed from the PRE-filter fetch results
@@ -5724,12 +5976,21 @@ Structured sources: RSS/Atom feeds, Hacker News threads, arXiv full text, PDFs (
             # text (grep-safe). stdout carries one REPORT line — never page text.
             pages = _prepare_report_pages(results)
             failures = [r for r in results if not r.success]
+        total_ms = int((time.monotonic() - t0) * 1000)
         log_usage({
             "query": config.query, "mode": "search",
             "urls_fetched": len(ok),
             "content_chars": fetched_chars,
             "ok": bool(pages or pdf_links), "error": None,
-            "ms": int((time.monotonic() - t0) * 1000), "timeout": False,
+            "ms": total_ms, "timeout": False,
+            "search_ms": search_status.get("search_ms", 0),
+            "ddg_ms": search_status.get("ddg_search_ms", 0),
+            "deepseek_ms": search_status.get("deepseek_search_ms", 0),
+            "bonus_ms": search_status.get("bonus_ms", 0),
+            "fetch_ms": search_status.get("fetch_ms", 0),
+            "post_ms": max(0, total_ms - core_ms),
+            "search_error": search_status.get("search_error"),
+            "deepseek_error": search_status.get("deepseek_error"),
             "deepseek_urls": search_status.get("deepseek_urls", 0),
             "deepseek_fallback": bool(search_status.get("deepseek_fallback")),
             "deepseek_content_pages": search_status.get("deepseek_content_pages", 0),
