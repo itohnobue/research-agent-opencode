@@ -6,6 +6,9 @@
     "webfetch": false
   },
   "websearch": false,
+  "experimental": {
+    "full_codemode": false
+  },
   "permissions": [
     { "action": "websearch", "resource": "*", "effect": "deny" },
     { "action": "webfetch", "resource": "*", "effect": "deny" }
